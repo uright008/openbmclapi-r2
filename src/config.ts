@@ -1,0 +1,231 @@
+import { readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { config as loadDotenv } from 'dotenv';
+
+if (existsSync(resolve(process.cwd(), '.env'))) {
+  loadDotenv({ path: resolve(process.cwd(), '.env') });
+}
+
+/** 本实现自己的版本 */
+export const VERSION = '0.1.0';
+/**
+ * 与主控对话时声明的协议版本。主控会校验 UA 里的 semver，低于门槛直接 400
+ * `BMCLAPI_AGENT_TOO_OLD`（实测 1.12.0/1.14.0/2.0.0 均可，`latest`/`Mozilla/5.0` 被拒）。
+ * 我们实现的是 openbmclapi 1.14.0 的协议，因此默认声称 1.14.0，
+ * 同时用 flavor 暴露真实身份，便于主控侧识别。
+ */
+export const AGENT_PROTOCOL_VERSION = process.env.AGENT_VERSION ?? '1.14.0';
+export const AGENT_UA_PRODUCT = process.env.AGENT_UA_PRODUCT ?? 'openbmclapi-cluster';
+export const USER_AGENT = `${AGENT_UA_PRODUCT}/${AGENT_PROTOCOL_VERSION}`;
+
+/** 原版 measure 路由硬上限：size > 200 -> 400（measure.route.ts:14） */
+export const MEASURE_PROTOCOL_MAX = 200;
+export const MIB = 1024 * 1024;
+
+function str(name: string, def?: string): string | undefined {
+  const v = process.env[name];
+  if (v === undefined || v === '') return def;
+  return v;
+}
+
+function required(name: string): string {
+  const v = str(name);
+  if (!v) throw new Error(`缺少环境变量 ${name}`);
+  return v;
+}
+
+function num(name: string, def: number): number {
+  const v = str(name);
+  if (v === undefined) return def;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new Error(`环境变量 ${name} 不是数字: ${v}`);
+  return n;
+}
+
+function bool(name: string, def: boolean): boolean {
+  const v = str(name);
+  if (v === undefined) return def;
+  return /^(1|true|yes|on)$/i.test(v);
+}
+
+function noProxyFromEnv(): string | undefined {
+  return str('NO_PROXY') ?? str('no_proxy');
+}
+
+/**
+ * 剥掉 endpoint 上多余的 path/query，S3 client 只接受 scheme://host
+ */
+function normalizeEndpoint(raw: string): string {
+  const u = new URL(raw);
+  return `${u.protocol}//${u.host}`;
+}
+
+export interface Config {
+  // ---- 控制面（与上游 openbmclapi 同名，便于对照） ----
+  clusterId: string;
+  clusterSecret: string;
+  /** 主控基址 */
+  control: string;
+  /** 上报给主控的对外 host / port（数据面 = Cloudflare 上的源站，不是本进程） */
+  publicHost: string;
+  publicPort: number;
+  publicProto: 'http' | 'https';
+  byoc: boolean;
+  noFastEnable: boolean;
+  flavor: { runtime: string; storage: string };
+
+  // ---- R2 ----
+  r2Endpoint: string;
+  r2AccessKey: string;
+  r2SecretKey: string;
+  r2Bucket: string;
+  /** 对象 key 前缀（'' 表示根） */
+  r2Prefix: string;
+  /** 对外源站基址，用于自检 */
+  originBase: string;
+  /** Node 直连 R2 时通常需要绕过本地代理 */
+  r2NoProxy: string | undefined;
+
+  // ---- measure 物化 ----
+  measureMax: number;
+  measureJobs: number;
+  measurePartMiB: number;
+  measureContentType: string;
+  /**
+   * measure 正文默认 no-store：
+   *  - 避免 Cloudflare 边缘缓存 19.6GiB 填充物；
+   *  - 保证主控量到的是「边缘->探测机」的真实吞吐，而不是被缓存放大。
+   */
+  measureCacheControl: string;
+  /** 正式文件按内容寻址，可长缓存 */
+  downloadCacheControl: string;
+
+  // ---- 同步 ----
+  syncConcurrency: number | undefined;
+  /** 单文件内存直传阈值，超过则流式 multipart */
+  syncBufferLimitMiB: number;
+  syncRetries: number;
+  stateDir: string;
+  /** 允许“清单里没拉全”也上线（默认 false，保持原版语义） */
+  allowPartialEnable: boolean;
+
+  // ---- 计数回填：数据面完全不在本进程，hits/bytes 一律回 0 ----
+  keepaliveZeroCounters: true;
+
+  // ---- 其它 ----
+  logLevel: string;
+  dryRun: boolean;
+  keepaliveIntervalMs: number;
+  checkFileIntervalMs: number;
+}
+
+function deriveOrigin(): { host: string; port: number; proto: 'http' | 'https'; base: string } {
+  const custom = str('R2_CUSTOM_HOST');
+  if (custom) {
+    const u = new URL(custom.startsWith('http') ? custom : `https://${custom}`);
+    const proto = u.protocol === 'http:' ? 'http' : 'https';
+    return {
+      host: str('CLUSTER_IP') ?? u.hostname,
+      port: num('CLUSTER_PUBLIC_PORT', proto === 'https' ? 443 : Number(u.port) || 80),
+      proto,
+      base: `${proto}://${u.hostname}${u.port ? `:${u.port}` : ''}`,
+    };
+  }
+  const host = required('CLUSTER_IP');
+  const proto = bool('CLUSTER_BYOC', true) ? 'https' : 'http';
+  const port = num('CLUSTER_PUBLIC_PORT', proto === 'https' ? 443 : 80);
+  return { host, port, proto, base: `${proto}://${host}:${port}` };
+}
+
+function load(): Config {
+  const origin = deriveOrigin();
+  const prefix = (str('R2_BASE_PATH', '/') ?? '/')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+  const measureMax = num('MEASURE_MAX', MEASURE_PROTOCOL_MAX);
+  if (measureMax > MEASURE_PROTOCOL_MAX) {
+    throw new Error(`MEASURE_MAX 不能超过主控协议上限 ${MEASURE_PROTOCOL_MAX}`);
+  }
+  return {
+    clusterId: required('CLUSTER_ID'),
+    clusterSecret: required('CLUSTER_SECRET'),
+    control: str('CLUSTER_BMCLAPI', 'https://openbmclapi.bangbang93.com')!,
+    publicHost: origin.host,
+    publicPort: origin.port,
+    publicProto: origin.proto,
+    byoc: bool('CLUSTER_BYOC', true),
+    noFastEnable: bool('NO_FAST_ENABLE', false),
+    // 上报给主控的“节点风味”：runtime 是本进程，storage 是真正的数据面（R2 源站）
+    flavor: {
+      runtime: str('FLAVOR_RUNTIME', `Node.js/${process.version} openbmclapi-r2/${VERSION}`)!,
+      storage: str('FLAVOR_STORAGE', 'r2')!,
+    },
+
+    r2Endpoint: normalizeEndpoint(required('R2_API')),
+    r2AccessKey: required('R2_AK'),
+    r2SecretKey: required('R2_SK'),
+    r2Bucket: str('R2_BUCKET', 'oba')!,
+    r2Prefix: prefix ? `${prefix}/` : '',
+    originBase: origin.base,
+    r2NoProxy: noProxyFromEnv(),
+
+    measureMax,
+    measureJobs: num('MEASURE_JOBS', 4),
+    measurePartMiB: num('MEASURE_PART_MIB', 5),
+    measureContentType: str('MEASURE_CONTENT_TYPE', 'application/octet-stream')!,
+    measureCacheControl: str('MEASURE_CACHE_CONTROL', 'no-store')!,
+    downloadCacheControl: str('DOWNLOAD_CACHE_CONTROL', 'public, max-age=31536000, immutable')!,
+
+    syncConcurrency: str('SYNC_CONCURRENCY') ? num('SYNC_CONCURRENCY', 4) : undefined,
+    syncBufferLimitMiB: num('SYNC_BUFFER_LIMIT_MIB', 32),
+    syncRetries: num('SYNC_RETRIES', 5),
+    stateDir: resolve(str('STATE_DIR', './state')!),
+    allowPartialEnable: bool('ALLOW_PARTIAL_ENABLE', false),
+
+    keepaliveZeroCounters: true,
+
+    logLevel: str('LOG_LEVEL', 'info')!,
+    dryRun: bool('DRY_RUN', false),
+    keepaliveIntervalMs: num('KEEPALIVE_INTERVAL_MS', 60_000),
+    checkFileIntervalMs: num('CHECK_FILE_INTERVAL_MS', 600_000),
+  };
+}
+
+function readSecret(name: string): string | undefined {
+  const file = str(`${name}_FILE`);
+  if (!file) return undefined;
+  try {
+    return readFileSync(file, 'utf8').trim();
+  } catch {
+    return undefined;
+  }
+}
+
+let cached: Config | undefined;
+
+export function getConfig(): Config {
+  if (!cached) cached = load();
+  return cached;
+}
+
+/** 打印到日志用的安全摘要（不含任何密钥） */
+export function describeConfig(c: Config): Record<string, unknown> {
+  return {
+    clusterId: `${c.clusterId.slice(0, 4)}…`,
+    control: c.control,
+    origin: `${c.publicProto}://${c.publicHost}:${c.publicPort}`,
+    originBase: c.originBase,
+    byoc: c.byoc,
+    r2: { endpoint: c.r2Endpoint, bucket: c.r2Bucket, prefix: c.r2Prefix || '(root)' },
+    measure: { max: c.measureMax, jobs: c.measureJobs, partMiB: c.measurePartMiB },
+    sync: {
+      concurrency: c.syncConcurrency ?? '(主控下发)',
+      bufferLimitMiB: c.syncBufferLimitMiB,
+      retries: c.syncRetries,
+    },
+    counters: 'keep-alive 恒回 hits=0 bytes=0（数据面不在本进程）',
+    dryRun: c.dryRun,
+    stateDir: c.stateDir,
+  };
+}
