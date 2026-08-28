@@ -93,6 +93,15 @@ export interface Config {
   measurePartMiB: number;
   measureContentType: string;
   /**
+   * copy = 只真实上传一个 200MiB 源对象，其余尺寸用服务端 UploadPartCopy(range) 拼；
+   * upload = 逐个真实上传（兜底，合计 20100 MiB 上行）。
+   */
+  measureMode: 'copy' | 'upload';
+  /** 源对象 key。它在源站上是可公网读到的（内容就是填充物），故放到点开头目录并标 private */
+  measureSourceKey: string;
+  /** 写完抽样回读头尾 1KiB 校验 pattern */
+  measureVerify: boolean;
+  /**
    * measure 正文默认 no-store：
    *  - 避免 Cloudflare 边缘缓存 19.6GiB 填充物；
    *  - 保证主控量到的是「边缘->探测机」的真实吞吐，而不是被缓存放大。
@@ -105,6 +114,10 @@ export interface Config {
   syncConcurrency: number | undefined;
   /** 单文件内存直传阈值，超过则流式 multipart */
   syncBufferLimitMiB: number;
+  /** 大文件分片并发上传数 */
+  uploadParallelParts: number;
+  requestTimeoutMs: number;
+  socketTimeoutMs: number;
   syncRetries: number;
   stateDir: string;
   /** 允许“清单里没拉全”也上线（默认 false，保持原版语义） */
@@ -174,11 +187,17 @@ function load(): Config {
     measureJobs: num('MEASURE_JOBS', 4),
     measurePartMiB: num('MEASURE_PART_MIB', 5),
     measureContentType: str('MEASURE_CONTENT_TYPE', 'application/octet-stream')!,
+    measureMode: (str('MEASURE_MODE', 'copy') as 'copy' | 'upload') ?? 'copy',
+    measureSourceKey: str('MEASURE_SOURCE_KEY', '.internal/measure-source')!,
+    measureVerify: bool('MEASURE_VERIFY', true),
     measureCacheControl: str('MEASURE_CACHE_CONTROL', 'no-store')!,
     downloadCacheControl: str('DOWNLOAD_CACHE_CONTROL', 'public, max-age=31536000, immutable')!,
 
     syncConcurrency: str('SYNC_CONCURRENCY') ? num('SYNC_CONCURRENCY', 4) : undefined,
     syncBufferLimitMiB: num('SYNC_BUFFER_LIMIT_MIB', 32),
+    uploadParallelParts: num('UPLOAD_PARALLEL_PARTS', 4),
+    requestTimeoutMs: num('REQUEST_TIMEOUT_MS', 120_000),
+    socketTimeoutMs: num('SOCKET_TIMEOUT_MS', 60_000),
     syncRetries: num('SYNC_RETRIES', 5),
     stateDir: resolve(str('STATE_DIR', './state')!),
     allowPartialEnable: bool('ALLOW_PARTIAL_ENABLE', false),
@@ -218,7 +237,13 @@ export function describeConfig(c: Config): Record<string, unknown> {
     originBase: c.originBase,
     byoc: c.byoc,
     r2: { endpoint: c.r2Endpoint, bucket: c.r2Bucket, prefix: c.r2Prefix || '(root)' },
-    measure: { max: c.measureMax, jobs: c.measureJobs, partMiB: c.measurePartMiB },
+    measure: {
+      max: c.measureMax,
+      jobs: c.measureJobs,
+      partMiB: c.measurePartMiB,
+      mode: c.measureMode,
+      sourceKey: c.measureSourceKey,
+    },
     sync: {
       concurrency: c.syncConcurrency ?? '(主控下发)',
       bufferLimitMiB: c.syncBufferLimitMiB,

@@ -3,9 +3,10 @@ import { parseArgs } from 'node:util';
 import { ControlClient } from './control/http.js';
 import { MIB, VERSION, describeConfig, getConfig, type Config } from './config.js';
 import { logger, setLogLevel, humanBytes } from './log.js';
-import { materializeMeasure, measureTotalBytes, parseMeasureSizes } from './r2/measure.js';
+import { materializeMeasure, measureTotalBytes } from './r2/measure.js';
 import { R2Store } from './r2/store.js';
 import { downloadKey, measureKey } from './r2/keys.js';
+import { parseRanges } from './util.js';
 
 const log = logger('cli');
 
@@ -21,10 +22,11 @@ BMCLAPI 分发节点：数据面完全交给 Cloudflare R2，本进程只做控�
                          --force             已存在也重写
                          --jobs=N
   sync                 按主控清单把缺失文件灌进 R2（单次）
+                         --limit=N --no-gc
   run                  常驻：注册上线 + keep-alive + 周期增量同步
   status               只读：桶内外对比 / 计数来源
   verify               抽样：源站 HTTP 取回的字节与清单 hash 是否一致
-                         --sample=N
+                         --sample=N [--seed=K] [--all]
   probe-cache          边缘缓存体检：源站是否把 404 也缓存了（上线前必查）
 
 公共 flag: --dry-run  --verbose  --help
@@ -41,6 +43,12 @@ async function main(): Promise<void> {
       sizes: { type: 'string', default: undefined },
       jobs: { type: 'string', default: undefined },
       sample: { type: 'string', default: '10' },
+      seed: { type: 'string', default: '1' },
+      all: { type: 'boolean', default: false },
+      limit: { type: 'string', default: undefined },
+      'no-gc': { type: 'boolean', default: false },
+      'no-measure': { type: 'boolean', default: false },
+      'skip-port-check': { type: 'boolean', default: false },
     },
   });
 
@@ -64,12 +72,16 @@ async function main(): Promise<void> {
       break;
     case 'sync': {
       const { runSync } = await import('./sync/sync.js');
-      await runSync(cfg);
+      const stats = await runSync(cfg, { gc: !flags['no-gc'], limit: flags.limit ? Number(flags.limit) : undefined });
+      if (stats.failed.length) process.exitCode = 1;
       break;
     }
     case 'run': {
       const { runForever } = await import('./run.js');
-      await runForever(cfg);
+      await runForever(cfg, {
+        measure: !flags['no-measure'],
+        skipPortCheck: flags['skip-port-check'],
+      });
       break;
     }
     case 'status': {
@@ -186,7 +198,7 @@ async function cmdInspect(cfg: Config): Promise<void> {
 }
 
 async function cmdMeasure(cfg: Config, flags: { force?: boolean; sizes?: string; jobs?: string }): Promise<void> {
-  const sizes = parseMeasureSizes(flags.sizes, cfg.measureMax);
+  const sizes = flags.sizes ? parseRanges(flags.sizes, cfg.measureMax) : undefined;
   const res = await materializeMeasure({
     sizes,
     force: Boolean(flags.force),

@@ -74,7 +74,7 @@ async function headOnce(
     () =>
       fetch(cfg.originBase + path, {
         method: 'GET',
-        cache: 'no-cache',
+        // 注意：Node fetch 的 RequestInit 没有 cache 字段；靠 URL 里的 nonce 保证必然未命中
         signal: AbortSignal.timeout(30_000),
       }),
     { retries: 2, label: `HEAD ${path}`, shouldRetry: (e) => !/abort|timeout/i.test(msg(e)) },

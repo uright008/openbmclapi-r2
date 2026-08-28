@@ -44,6 +44,8 @@ export interface PutStreamOptions extends PutMeta {
   partSize?: number;
   /** 回调节流：每写入一个分片报告累计字节 */
   onProgress?: (bytes: number) => void;
+  /** 并发上传的分片数（大文件吞吐关键） */
+  parallelParts?: number;
 }
 
 export class R2Store {
@@ -144,14 +146,21 @@ export class R2Store {
     );
     const UploadId = mp.UploadId!;
     const parts: { ETag: string; PartNumber: number }[] = [];
+    // 分片并发上传：链路 RTT 高时，串行分片会把吞吐压到单连接水平
+    const limit = Math.max(1, opts.parallelParts ?? getConfig().uploadParallelParts);
+    const inflight = new Set<Promise<void>>();
     let carried = Buffer.alloc(0);
     let partNumber = 1;
     let sent = 0;
+    let failed: unknown;
 
     const abort = async () => {
       await this.client
         .send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: key, UploadId }))
         .catch((e) => log.warn('abort multipart 失败', (e as Error).message));
+    };
+    const drainOne = async () => {
+      while (inflight.size >= limit) await Promise.race(inflight);
     };
 
     try {
@@ -160,13 +169,32 @@ export class R2Store {
         hash?.update(c as Uint8Array);
         carried = carried.length === 0 ? Buffer.from(c) : Buffer.concat([carried, c]);
         while (carried.length >= partSize) {
-          const part = carried.subarray(0, partSize);
+          const part = Buffer.from(carried.subarray(0, partSize));
           carried = Buffer.from(carried.subarray(partSize));
-          parts.push(await this.uploadPart(key, UploadId, partNumber++, part));
-          sent += part.length;
-          opts.onProgress?.(sent);
+          const no = partNumber++;
+          await drainOne();
+          const task = (async () => {
+            if (failed) return;
+            const p = await this.uploadPart(key, UploadId, no, part);
+            parts.push(p);
+            sent += part.length;
+            opts.onProgress?.(sent);
+          })();
+          // 只在 finally 之后的那条链上挂 catch，否则 Promise.prototype.finally
+          // 返回的新 promise 会变成 unhandled rejection 直接干掉进程
+          const tracked = task
+            .catch((e) => {
+              failed ??= e;
+            })
+            .finally(() => {
+              inflight.delete(tracked);
+            });
+          inflight.add(tracked);
         }
       }
+      await Promise.allSettled(inflight);
+      if (failed) throw failed;
+
       const actual = hash?.digest('hex');
       if (opts.expectedHash && actual !== opts.expectedHash.toLowerCase()) {
         throw new Error(`校验失败: 期望 ${opts.expectedHash} 实际 ${actual}`);
@@ -183,6 +211,7 @@ export class R2Store {
         sent += carried.length;
         opts.onProgress?.(sent);
       }
+      parts.sort((a, b) => a.PartNumber - b.PartNumber);
       await this.client.send(
         new CompleteMultipartUploadCommand({
           Bucket: this.bucketName,
@@ -192,6 +221,7 @@ export class R2Store {
         }),
       );
     } catch (err) {
+      await Promise.allSettled(inflight);
       await abort();
       throw err;
     }

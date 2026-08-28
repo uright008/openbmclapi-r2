@@ -26,9 +26,8 @@ function loadToken() {
       const tok = j?.oauth_token?.access_token ?? j?.api_token ?? j?.access_token;
       if (tok) return { token: tok, from: p, refresh: j?.oauth_token?.refresh_token };
     } else {
-      const m = raw.match(/oauth_token\s*=\s*"([^"]+)"/) ?? raw.match(/api_token\s*=\s*"([^"]+)"/);
-      const inner = m?.[1]?.match(/access_token\s*=\s*"([^"]+)"/)?.[1] ?? m?.[1];
-      if (inner) return { token: inner, from: p };
+      const m = raw.match(/^oauth_token\s*=\s*"([^"]+)"/m) ?? raw.match(/access_token\s*=\s*"([^"]+)"/);
+      if (m?.[1]) return { token: m[1], from: p };
     }
   }
   throw new Error('找不到 wrangler 登录凭证（可设置 CF_WRANGLER_LOGIN=<login.json 路径> 或 CF_API_TOKEN）');

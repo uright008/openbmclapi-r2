@@ -60,7 +60,9 @@ export function downloadKey(layout: KeyLayout, hash: string): string {
 }
 
 export function requestPathForDownload(hash: string): string {
-  assertHash(hash);
+  // 先规整大小写再校验：R2 key 大小写敏感，统一小写才是规范形态，
+  // 否则同一个对象的两种 URL 写法会生成两个对象
+  assertHash(hash.toLowerCase());
   return `/${DOWNLOAD_PREFIX}${hash.toLowerCase()}`;
 }
 

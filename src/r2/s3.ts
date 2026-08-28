@@ -1,4 +1,6 @@
 import { S3Client } from '@aws-sdk/client-s3';
+import { NodeHttpHandler } from '@smithy/node-http-handler';
+import { Agent as HttpsAgent } from 'node:https';
 import { getConfig } from '../config.js';
 
 /**
@@ -17,7 +19,16 @@ export function s3(): S3Client {
     forcePathStyle: true,
     requestChecksumCalculation: 'WHEN_REQUIRED',
     responseChecksumValidation: 'WHEN_REQUIRED',
-    maxAttempts: 0, // 我们自己管重试，避免双重放大
+    // 中间链路（本地透明代理/家用宽带上行）会静默掐连接：
+    // 给 socket 一个硬超时，让它变成可重试的错误，而不是把进程干掉
+    requestHandler: new NodeHttpHandler({
+      httpsAgent: new HttpsAgent({ keepAlive: true, maxSockets: 64, timeout: 30_000 }),
+      requestTimeout: getConfig().requestTimeoutMs,
+      socketTimeout: getConfig().socketTimeoutMs,
+      connectionTimeout: 15_000,
+    }),
+    // 分片/HEAD/LIST 这类幂等请求交给 SDK 重试；我们外层还有一层整对象重试
+    maxAttempts: 3,
   });
 }
 
