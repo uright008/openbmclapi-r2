@@ -1,8 +1,8 @@
 import { ControlClient } from './control/http.js';
 import { NodeChannel } from './control/socket.js';
-import { type Config } from './config.js';
+import { type Config, MIB } from './config.js';
 import { humanBytes, logger } from './log.js';
-import { measureKey } from './r2/keys.js';
+import { MEASURE_PREFIX, measureSizesUpTo } from './r2/keys.js';
 import { materializeMeasure, measureExpectedLength } from './r2/measure.js';
 import { R2Store } from './r2/store.js';
 import { runSync } from './sync/sync.js';
@@ -168,19 +168,39 @@ async function syncWithRetry(cfg: Config): Promise<void> {
   }
 }
 
-/** measure 必须“穷举”存在，否则主控的带宽测量会 404 */
+/**
+ * measure 必须“穷举”存在，否则主控的带宽测量会 404。
+ * 抽检方式：不做逐 key HEAD 探针，而是按 measure/ 前缀一次 ListObjectsV2 拉回全部对象，
+ * 直接用返回的 Size 与 key 隐含的期望长度比对（0..measureMax 一个不落）。
+ */
 async function ensureMeasure(cfg: Config, store: R2Store): Promise<void> {
-  const probes = [0, 1, Math.min(2, cfg.measureMax), cfg.measureMax];
-  let missing = 0;
-  for (const size of probes) {
-    const head = await store.head(store.rel(measureKey(store.layout, size))).catch(() => null);
-    if (!head || head.size !== measureExpectedLength(size)) missing++;
+  const want = measureSizesUpTo(cfg.measureMax); // 0..max 穷举
+  const expectBytes = new Map(want.map((s) => [String(s), measureExpectedLength(s)]));
+  const seen = new Map<string, number>(); // 'N' -> 实际字节
+  let stray = 0;
+  let totalBytes = 0;
+  for await (const o of store.list(MEASURE_PREFIX)) {
+    const rel = store.rel(o.Key!);
+    const n = rel.slice(MEASURE_PREFIX.length);
+    const sz = o.Size ?? -1;
+    totalBytes += sz;
+    if (expectBytes.has(n)) seen.set(n, sz);
+    else stray++;
   }
-  if (missing === 0) {
-    log.info(`measure 探针对象齐全（抽查 ${probes.join(',')} MiB）`);
+  const missing = want.filter((s) => !seen.has(String(s)));
+  const wrongSize = [...seen].filter(([n, sz]) => sz !== expectBytes.get(n));
+  if (missing.length === 0 && wrongSize.length === 0) {
+    log.info(
+      `measure 对象齐全：list 到 ${seen.size}/${want.length} 个（合计 ${humanBytes(totalBytes)}）` +
+        (stray ? `，另有 ${stray} 个 0..${cfg.measureMax} 之外的 measure/ 对象` : ''),
+    );
     return;
   }
-  log.warn(`measure 缺失/长度不符 ${missing} 个，开始穷举物化（合计约 ${humanBytes(((cfg.measureMax * (cfg.measureMax + 1)) / 2) * 1024 * 1024)}）`);
+  log.warn(
+    `measure 不齐：缺失 ${missing.length} 个、长度不符 ${wrongSize.length} 个` +
+      (missing.length ? `（如 measure/${missing.slice(0, 5).join(',measure/')}…）` : '') +
+      `，开始穷举物化（合计约 ${humanBytes(((cfg.measureMax * (cfg.measureMax + 1)) / 2) * MIB)}）`,
+  );
   const res = await materializeMeasure();
   if (res.failed.length) throw new Error(`measure 物化失败 ${res.failed.length} 个`);
 }

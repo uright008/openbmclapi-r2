@@ -49,33 +49,62 @@ export function groupByHash(files: FileEntry[]): Map<string, SyncUnit> {
   return units;
 }
 
-/** 列出桶内已有 download/<hash>，返回 hash -> size */
-export async function scanBucket(store: R2Store): Promise<Map<string, number>> {
+/** download key 的 hash 首字符必然是 hex（keys.ts 强制），按它切段并行列举 */
+const HASH_FIRST_CHARS = '0123456789abcdef'.split('');
+
+/**
+ * 列出桶内已有 download/<hash>，返回 hash -> size。
+ *
+ * 并行化：ListObjectsV2 的 MaxKeys 上限固定 1000，同一前缀只能靠
+ * ContinuationToken 串行翻页——21 万对象 ≈ 210 页 = 210 个串行 RTT。
+ * download key 的 hash 首字符是 0-9a-f 之一且近似均匀，因此按首字符切成
+ * 16 段，每段独立翻页、段间并发（jobs 个 worker），总延迟降到约
+ * ceil(210/16) ≈ 13 个 RTT。请求总数不变（仍约 ceil(N/1000)，小桶至多多
+ * 16 次空页请求，可忽略）。
+ */
+export async function scanBucket(
+  store: Pick<R2Store, 'list' | 'rel'>,
+  jobs = HASH_FIRST_CHARS.length,
+): Promise<Map<string, number>> {
+  const segs = new Array<Map<string, number>>(HASH_FIRST_CHARS.length);
+  await mapWithConcurrency(HASH_FIRST_CHARS, jobs, async (c, i) => {
+    const seg = new Map<string, number>();
+    for await (const o of store.list(`download/${c}`)) {
+      if (!o.Key) continue;
+      const hash = store.rel(o.Key).slice('download/'.length);
+      if (hash) seg.set(hash, Number(o.Size ?? 0));
+    }
+    segs[i] = seg;
+  });
   const out = new Map<string, number>();
-  for await (const o of store.list('download/')) {
-    if (!o.Key) continue;
-    const hash = store.rel(o.Key).slice('download/'.length);
-    if (hash) out.set(hash, Number(o.Size ?? 0));
-  }
+  for (const seg of segs) for (const [hash, size] of seg) out.set(hash, size);
   return out;
+}
+
+export interface PlanResult {
+  units: SyncUnit[];
+  missing: SyncUnit[];
+  /** 桶内现有 download 对象（hash -> size）；GC/printStatus 直接复用，避免二次 list */
+  existing: Map<string, number>;
+  bucketObjects: number;
+  bucketBytes: number;
 }
 
 export async function plan(
   cfg: Config,
   store: R2Store,
   control: ControlClient,
-): Promise<{ units: SyncUnit[]; missing: SyncUnit[]; bucketObjects: number; bucketBytes: number }> {
+): Promise<PlanResult> {
   const files = await control.files();
   persistManifest(cfg, files);
   const units = [...groupByHash(files).values()];
   const existing = await scanBucket(store);
   const missing = units.filter((u) => existing.get(u.hash) !== u.size);
   let bucketBytes = 0;
-  for (const [hash, size] of existing) {
-    void hash;
+  for (const size of existing.values()) {
     bucketBytes += size;
   }
-  return { units, missing, bucketObjects: existing.size, bucketBytes };
+  return { units, missing, existing, bucketObjects: existing.size, bucketBytes };
 }
 
 export async function runSync(cfg: Config, opts: { gc?: boolean; limit?: number } = {}): Promise<SyncStats> {
@@ -130,9 +159,9 @@ export async function runSync(cfg: Config, opts: { gc?: boolean; limit?: number 
 
   if (opts.gc ?? true) {
     const keep = new Set(planRes.units.map((u) => u.hash));
-    const existing = await scanBucket(store);
+    // 直接复用 plan 已列举的桶内容，不再第二次全量 list
     const doomed: string[] = [];
-    for (const hash of existing.keys()) if (!keep.has(hash)) doomed.push(`download/${hash}`);
+    for (const hash of planRes.existing.keys()) if (!keep.has(hash)) doomed.push(`download/${hash}`);
     if (doomed.length) {
       stats.gcDeleted = await store.deleteMany(doomed);
       log.info(`GC: 删除 ${stats.gcDeleted} 个清单外对象（只扫 download/ 前缀，绝不动 measure/）`);
@@ -276,8 +305,7 @@ export function loadManifest(cfg: Config): FileEntry[] | undefined {
 export async function printStatus(cfg: Config): Promise<void> {
   const store = new R2Store();
   const control = new ControlClient(cfg);
-  const [planned] = [await plan(cfg, store, control)];
-  const existing = await scanBucket(store);
+  const planned = await plan(cfg, store, control);
   let measure = 0;
   let measureBytes = 0;
   for await (const o of store.list('measure/')) {
@@ -290,7 +318,7 @@ export async function printStatus(cfg: Config): Promise<void> {
       `清单唯一 hash     ${planned.units.length}`,
       `缺失             ${planned.missing.length}` +
         ` (${humanBytes(planned.missing.reduce((a, u) => a + u.size, 0))})`,
-      `桶内 download/   ${existing.size} 个 / ${humanBytes(downloadBytes)}`,
+      `桶内 download/   ${planned.bucketObjects} 个 / ${humanBytes(downloadBytes)}`,
       `桶内 measure/    ${measure} 个 / ${humanBytes(measureBytes)}`,
       `本进程服务字节    0（数据面在 ${cfg.originBase}）`,
       '',

@@ -5,3 +5,5 @@ state/
 *.log
 vendor/
 .wrangler/
+tmps/
+.reasonix/
