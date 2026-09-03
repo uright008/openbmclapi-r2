@@ -133,6 +133,10 @@ export class R2Store {
    */
   async putStream(rel: string, body: Readable, opts: PutStreamOptions = {}): Promise<void> {
     const partSize = opts.partSize ?? 5 * 1024 * 1024;
+    // 兜底 error 监听：分片并发等待（drainOne）或流被提前 destroy 时，底层
+    // （fetch body / undici）的错误事件若无监听器会触发 Unhandled 'error' event
+    // 直接崩溃。noop 不吞错——for-await 依然能捕获错误并走 abort 路径。
+    body.on('error', () => undefined);
     if (getConfig().dryRun) {
       let total = 0;
       for await (const c of body) total += (c as Buffer).length;
@@ -141,29 +145,31 @@ export class R2Store {
     }
     const key = this.key(rel);
     const hash = opts.expectedHash ? createHash(hashAlgOf(opts.expectedHash)) : undefined;
-    const mp = await this.client.send(
-      new CreateMultipartUploadCommand({ Bucket: this.bucketName, Key: key, ...httpMeta(opts) }),
-    );
-    const UploadId = mp.UploadId!;
-    const parts: { ETag: string; PartNumber: number }[] = [];
-    // 分片并发上传：链路 RTT 高时，串行分片会把吞吐压到单连接水平
-    const limit = Math.max(1, opts.parallelParts ?? getConfig().uploadParallelParts);
+    // 状态提到 try 外：CreateMultipartUpload 失败时 catch 也能幂等收尾
     const inflight = new Set<Promise<void>>();
-    let carried = Buffer.alloc(0);
-    let partNumber = 1;
-    let sent = 0;
-    let failed: unknown;
-
-    const abort = async () => {
-      await this.client
-        .send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: key, UploadId }))
-        .catch((e) => log.warn('abort multipart 失败', (e as Error).message));
-    };
-    const drainOne = async () => {
-      while (inflight.size >= limit) await Promise.race(inflight);
-    };
-
+    let abort = async () => undefined;
     try {
+      const mp = await this.client.send(
+        new CreateMultipartUploadCommand({ Bucket: this.bucketName, Key: key, ...httpMeta(opts) }),
+      );
+      const UploadId = mp.UploadId!;
+      abort = async () => {
+        await this.client
+          .send(new AbortMultipartUploadCommand({ Bucket: this.bucketName, Key: key, UploadId }))
+          .catch((e) => log.warn('abort multipart 失败', (e as Error).message));
+      };
+      const parts: { ETag: string; PartNumber: number }[] = [];
+      // 分片并发上传：链路 RTT 高时，串行分片会把吞吐压到单连接水平
+      const limit = Math.max(1, opts.parallelParts ?? getConfig().uploadParallelParts);
+      let carried = Buffer.alloc(0);
+      let partNumber = 1;
+      let sent = 0;
+      let failed: unknown;
+
+      const drainOne = async () => {
+        while (inflight.size >= limit) await Promise.race(inflight);
+      };
+
       for await (const chunk of body) {
         const c = chunk as Buffer;
         hash?.update(c as Uint8Array);

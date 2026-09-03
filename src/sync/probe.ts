@@ -80,7 +80,7 @@ async function headOnce(
     { retries: 2, label: `HEAD ${path}`, shouldRetry: (e) => !/abort|timeout/i.test(msg(e)) },
   );
   const length = Number(res.headers.get('content-length') ?? -1);
-  await res.body?.cancel();
+  await res.body?.cancel().catch(() => undefined);
   return {
     status: res.status,
     cacheStatus: res.headers.get('cf-cache-status') ?? '-',

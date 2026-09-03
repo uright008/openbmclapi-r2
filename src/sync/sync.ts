@@ -177,7 +177,13 @@ async function syncOne(cfg: Config, store: R2Store, dl: ControlDownloader, unit:
               metadata: { 'bmclapi-path': unit.path, 'bmclapi-size': String(unit.size), 'bmclapi-refs': String(unit.refs) },
             });
           } finally {
-            res.body.destroy();
+            // 流可能已因网络断损坏（底层 undici 报错后 destroy 可能再抛一次），
+            // 这里必须容错，否则会掩盖真正的失败原因
+            try {
+              res.body.destroy();
+            } catch {
+              /* 已损坏的流，忽略 */
+            }
           }
           const head = await store.head(rel);
           if (!head) throw new Error('写入后回读不到对象');

@@ -56,7 +56,7 @@ export class ControlDownloader {
       });
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const loc = res.headers.get('location');
-        await res.body?.cancel();
+        await res.body?.cancel().catch(() => undefined);
         if (!loc || hop === 8) throw Object.assign(new Error('重定向失败或次数过多'), { redirectUrls });
         current = new URL(loc, current);
         redirectUrls.push(current.toString());
@@ -64,15 +64,42 @@ export class ControlDownloader {
       }
       if (!res.ok || !res.body) {
         const text = res.body ? (await res.text()).slice(0, 200) : '';
-        await res.body?.cancel();
+        await res.body?.cancel().catch(() => undefined);
         throw Object.assign(new Error(`GET ${pathOrUrl} -> ${res.status} ${text}`), {
           status: res.status,
           redirectUrls,
         });
       }
       const cl = res.headers.get('content-length');
+      const webBody = res.body as import('stream/web').ReadableStream;
+      // Node 的 Readable.fromWeb 在创建时就 getReader() 锁定底层流，且一旦锁定就
+      // 永远无法解锁（读完 / destroy / cancel 都不行）。若主控返回的 body 已被锁定
+      // （网络异常、连接被复用等），fromWeb 会同步抛 "Invalid state: ReadableStream is locked"。
+      // 显式检查 + 容错，syncOne 的重试会重新 fetch 一个新连接。
+      if (webBody.locked) {
+        await webBody.cancel().catch(() => undefined);
+        throw Object.assign(new Error(`主控返回的 body 已被锁定（${res.status} ${current}），丢弃该响应`), {
+          status: res.status,
+          redirectUrls,
+        });
+      }
+      let body: Readable;
+      try {
+        body = Readable.fromWeb(webBody);
+      } catch (e) {
+        await webBody.cancel().catch(() => undefined);
+        throw Object.assign(new Error(`包装主控 body 失败: ${(e as Error)?.message ?? String(e)}（${res.status} ${current}）`), {
+          status: res.status,
+          redirectUrls,
+        });
+      }
+      // 兜底 error 监听：网络断时 undici 底层流的错误会转发到这个 Readable。
+      // 若此刻没有人在 for-await 读它（分片并发等待中、或已被 destroy），无监听器的
+      // 'error' 事件会直接炸掉整个进程（Unhandled 'error' event）。noop 不吞错——
+      // for-await 依然能捕获错误走 abort/重试，只是不会 unhandled 崩溃。
+      body.on('error', () => undefined);
       return {
-        body: Readable.fromWeb(res.body as import('stream/web').ReadableStream),
+        body,
         status: res.status,
         contentLength: cl ? Number(cl) : undefined,
         contentType: res.headers.get('content-type') ?? undefined,
