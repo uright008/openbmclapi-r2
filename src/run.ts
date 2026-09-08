@@ -1,6 +1,6 @@
 import { ControlClient } from './control/http.js';
 import { NodeChannel } from './control/socket.js';
-import { type ClusterCredential, type Config, MIB } from './config.js';
+import { type ClusterCredential, selectOnlineClusters, type Config, MIB } from './config.js';
 import { humanBytes, logger } from './log.js';
 import { MEASURE_PREFIX, measureSizesUpTo } from './r2/keys.js';
 import { materializeMeasure, measureExpectedLength } from './r2/measure.js';
@@ -38,8 +38,12 @@ interface Worker {
  */
 export async function runForever(cfg: Config, opts: RunOptions = {}): Promise<void> {
   const store = new R2Store();
-  const creds = opts.clusters ?? cfg.clusters;
+  // 身份子集：CLI --clusters 显式优先；否则按 CLUSTER_ONLINE_COUNT 随机抽（不填=全上）
+  const creds = opts.clusters ?? selectOnlineClusters(cfg.clusters, cfg.onlineCount);
   if (creds.length === 0) throw new Error('没有可用 cluster（CLUSTERS 为空？）');
+  if (creds.length < cfg.clusters.length) {
+    log.info(`选择性上线：${creds.length}/${cfg.clusters.length} [${creds.map((c) => c.id.slice(0, 6)).join(', ')}]`);
+  }
   const workers: Worker[] = creds.map((c) => {
     const control = new ControlClient(cfg, c);
     const tag = c.id.slice(0, 6);
@@ -237,10 +241,15 @@ export interface PreflightResult {
  */
 export async function preflightOrigin(
   cfg: Config,
-  opts: { count?: number; skipPortCheck?: boolean } = {},
+  opts: { clusters?: ClusterCredential[]; count?: number; skipPortCheck?: boolean } = {},
 ): Promise<PreflightResult[]> {
-  const creds = opts.count ? cfg.clusters.slice(0, opts.count) : cfg.clusters;
+  // 与 run 一致的选择逻辑：显式 clusters 优先，否则 count 取前 N，再否则按 ONLINE_COUNT 随机
+  const base = opts.clusters ?? cfg.clusters;
+  const creds = opts.clusters ? base : opts.count ? base.slice(0, opts.count) : selectOnlineClusters(base, cfg.onlineCount);
   const results: PreflightResult[] = [];
+  if (creds.length < cfg.clusters.length) {
+    log.info(`选择性探路：${creds.length}/${cfg.clusters.length} [${creds.map((c) => c.id.slice(0, 6)).join(', ')}]`);
+  }
   for (const [i, c] of creds.entries()) {
     const tag = c.id.slice(0, 6);
     if (i > 0) await sleep(cfg.startStaggerMs);

@@ -58,6 +58,27 @@ export interface ClusterCredential {
   secret: string;
 }
 
+/**
+ * 本次上线用哪些身份（纯函数，可单测）：
+ *  - count 未设置 → 全部；
+ *  - count >= 总数 → 全部；
+ *  - 否则随机抽 count 个（Fisher-Yates 部分洗牌，rand 可注入以便测试）。
+ * 每次启动抽一次，抽到谁日志里会打印 tag。
+ */
+export function selectOnlineClusters(
+  clusters: ClusterCredential[],
+  count: number | undefined,
+  rand: () => number = Math.random,
+): ClusterCredential[] {
+  if (count === undefined || count >= clusters.length) return [...clusters];
+  const idx = clusters.map((_, i) => i);
+  for (let i = 0; i < count; i++) {
+    const j = i + Math.floor(rand() * (idx.length - i));
+    [idx[i], idx[j]] = [idx[j]!, idx[i]!];
+  }
+  return idx.slice(0, count).map((i) => clusters[i]!);
+}
+
 const envVal = (env: NodeJS.ProcessEnv, name: string): string | undefined => {
   const v = env[name];
   if (v === undefined || v === '') return undefined;
@@ -117,6 +138,15 @@ function assertUnique(out: ClusterCredential[]): void {
     if (seen.has(c.id)) throw new Error(`cluster ${c.id} 重复配置`);
     seen.add(c.id);
   }
+}
+
+/** CLUSTER_ONLINE_COUNT：本次随机上线几个。不填=全上；填了必须>=1 的整数 */
+function parseOnlineCount(): number | undefined {
+  const v = str('CLUSTER_ONLINE_COUNT');
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`环境变量 CLUSTER_ONLINE_COUNT 非法: ${v}（必须是 >=1 的整数）`);
+  return n;
 }
 
 /**
@@ -204,6 +234,8 @@ export interface Config {
   opConcurrency: number;
   /** 多 cluster 错峰启动间隔（毫秒），避免 token/socket 一起打出去 */
   startStaggerMs: number;
+  /** 本次随机上线几个（CLUSTER_ONLINE_COUNT）。不填 = 全上 */
+  onlineCount: number | undefined;
 
   // ---- 其它 ----
   logLevel: string;
@@ -287,6 +319,7 @@ function load(): Config {
 
     opConcurrency: Math.max(1, num('CLUSTER_OP_CONCURRENCY', 2)),
     startStaggerMs: Math.max(0, num('CLUSTER_START_STAGGER_MS', 4000)),
+    onlineCount: parseOnlineCount(),
 
     logLevel: str('LOG_LEVEL', 'info')!,
     dryRun: bool('DRY_RUN', false),
@@ -318,6 +351,7 @@ export function describeConfig(c: Config): Record<string, unknown> {
     clusterId: `${c.clusterId.slice(0, 4)}…`,
     clusters: c.clusters.map((x) => `${x.id.slice(0, 4)}…`),
     clusterCount: c.clusters.length,
+    onlineCount: c.onlineCount ?? '(全部)',
     control: c.control,
     origin: `${c.publicProto}://${c.publicHost}:${c.publicPort}`,
     originBase: c.originBase,
