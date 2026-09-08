@@ -74,6 +74,8 @@ export class NodeChannel {
     this.connecting = new Promise<void>((resolve, reject) => {
       const socket = connect(this.cfg.control, {
         transports: ['websocket'],
+        // 默认复用同一 URL 的传输层；CLUSTER_SOCKET_FORCE_NEW=true 则每身份独立 TCP
+        forceNew: this.cfg.socketForceNew,
         auth: (cb) => {
           this.getToken()
             .then((token) => cb({ token }))

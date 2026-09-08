@@ -236,6 +236,11 @@ export interface Config {
   startStaggerMs: number;
   /** 本次随机上线几个（CLUSTER_ONLINE_COUNT）。不填 = 全上 */
   onlineCount: number | undefined;
+  /**
+   * 每个 cluster 独立物理连接（CLUSTER_SOCKET_FORCE_NEW）。
+   * 默认 false：同 URL 复用一条传输层（多路复用）；true 则每身份一条独立 TCP。
+   */
+  socketForceNew: boolean;
 
   // ---- 其它 ----
   logLevel: string;
@@ -320,6 +325,7 @@ function load(): Config {
     opConcurrency: Math.max(1, num('CLUSTER_OP_CONCURRENCY', 2)),
     startStaggerMs: Math.max(0, num('CLUSTER_START_STAGGER_MS', 4000)),
     onlineCount: parseOnlineCount(),
+    socketForceNew: bool('CLUSTER_SOCKET_FORCE_NEW', false),
 
     logLevel: str('LOG_LEVEL', 'info')!,
     dryRun: bool('DRY_RUN', false),
