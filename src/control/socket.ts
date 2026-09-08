@@ -35,6 +35,15 @@ function unwrap(res: unknown, what: string): unknown {
 }
 
 /**
+ * 限流识别：HTTP 429 / "Too many requests" / "rate limit" / 限流字样。
+ * 认出来就只退避、不重建连接（连接没坏，只是服务端让慢点）。
+ */
+export function isRateLimitError(e: unknown): boolean {
+  const m = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+  return /429|too many requests|rate.?limit|slow down|too fast|限流/i.test(m);
+}
+
+/**
  * 与主控的 socket.io 控制通道（上游 cluster.ts:420-619）。
  * 这里只保留控制面事件——没有任何文件字节经过它。
  */
@@ -169,6 +178,12 @@ export class NodeChannel {
       } catch (e) {
         if (attempt >= 2) throw new Error(`${event} 失败: ${msg(e)}`);
         attempt++;
+        if (isRateLimitError(e)) {
+          // 被限流：连接没坏，别重建，只退避等服务端消气
+          log.warn(`${this.tag()}${event} 被限流，退避后重试(${attempt}/3)`);
+          await backoff(attempt + 2, 1000);
+          continue;
+        }
         log.warn(`${event} 失败(${msg(e)})，${attempt}/3 重试`);
         await backoff(attempt, 1000);
         await this.reconnect();

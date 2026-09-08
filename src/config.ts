@@ -230,15 +230,19 @@ export interface Config {
   keepaliveZeroCounters: true;
 
   // ---- 多 cluster 并发保护 ----
-  /** 注册类操作（port-check/enable）最大并发：主控是真机探测，burst 会被限 */
+  /**
+   * 注册类操作（port-check/enable）最大并发。实测并发打出去没问题，
+   * 撞上 429 会自动退避重试，所以这里只做粗粒度兜底，默认 5。
+   */
   opConcurrency: number;
-  /** 多 cluster 错峰启动间隔（毫秒），避免 token/socket 一起打出去 */
+  /** 多 cluster 启动间隔（毫秒）。默认 1s：基本并发，只为日志有序 */
   startStaggerMs: number;
   /** 本次随机上线几个（CLUSTER_ONLINE_COUNT）。不填 = 全上 */
   onlineCount: number | undefined;
   /**
-   * 每个 cluster 独立物理连接（CLUSTER_SOCKET_FORCE_NEW）。
-   * 默认 false：同 URL 复用一条传输层（多路复用）；true 则每身份一条独立 TCP。
+   * 每个 cluster 独立物理连接（CLUSTER_SOCKET_FORCE_NEW，默认 true 常驻）。
+   * 同一个 origin 上 3 个及以上身份时，复用传输层会被主控整条连接判踢（实测），
+   * 所以多身份下必须每身份一条独立 TCP；设为 false 可回到复用行为。
    */
   socketForceNew: boolean;
 
@@ -322,10 +326,10 @@ function load(): Config {
 
     keepaliveZeroCounters: true,
 
-    opConcurrency: Math.max(1, num('CLUSTER_OP_CONCURRENCY', 2)),
-    startStaggerMs: Math.max(0, num('CLUSTER_START_STAGGER_MS', 4000)),
+    opConcurrency: Math.max(1, num('CLUSTER_OP_CONCURRENCY', 5)),
+    startStaggerMs: Math.max(0, num('CLUSTER_START_STAGGER_MS', 1000)),
     onlineCount: parseOnlineCount(),
-    socketForceNew: bool('CLUSTER_SOCKET_FORCE_NEW', false),
+    socketForceNew: bool('CLUSTER_SOCKET_FORCE_NEW', true),
 
     logLevel: str('LOG_LEVEL', 'info')!,
     dryRun: bool('DRY_RUN', false),

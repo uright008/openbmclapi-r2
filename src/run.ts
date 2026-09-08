@@ -1,12 +1,12 @@
 import { ControlClient } from './control/http.js';
-import { NodeChannel } from './control/socket.js';
+import { isRateLimitError, NodeChannel } from './control/socket.js';
 import { type ClusterCredential, selectOnlineClusters, type Config, MIB } from './config.js';
 import { humanBytes, logger } from './log.js';
 import { MEASURE_PREFIX, measureSizesUpTo } from './r2/keys.js';
 import { materializeMeasure, measureExpectedLength } from './r2/measure.js';
 import { R2Store } from './r2/store.js';
 import { runSync } from './sync/sync.js';
-import { backoff, msg, Semaphore, sleep } from './util.js';
+import { backoff, msg, retry, Semaphore, sleep } from './util.js';
 
 const log = logger('run');
 
@@ -148,7 +148,14 @@ async function supervise(
       }
       if (!opts.skipPortCheck) {
         try {
-          await opSem.run(() => w.channel.portCheck());
+          // 并发 port-check 允许打出去：撞上 429 只退避重试，不算失败
+          await opSem.run(() =>
+            retry(() => w.channel.portCheck(), {
+              retries: 6,
+              label: `port-check/${w.tag}`,
+              shouldRetry: (e) => isRateLimitError(e),
+            }),
+          );
         } catch (e) {
           throw new Error(
             `port-check 失败: ${msg(e)}；主控会访问 ` +
@@ -159,7 +166,13 @@ async function supervise(
       } else {
         log.warn(`[${w.tag}] 已跳过 port-check`);
       }
-      await opSem.run(() => w.channel.enable());
+      await opSem.run(() =>
+        retry(() => w.channel.enable(), {
+          retries: 6,
+          label: `enable/${w.tag}`,
+          shouldRetry: (e) => isRateLimitError(e),
+        }),
+      );
       w.online = true;
       w.rounds = 0;
       log.info(`[${w.tag}] 在线，心跳间隔 ${cfg.keepaliveIntervalMs}ms`);
