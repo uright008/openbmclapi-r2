@@ -184,9 +184,9 @@ async function heartbeatLoop(cfg: Config, w: Worker, isStopping: () => boolean):
   for (;;) {
     if (await sleepOrStopped(cfg.keepaliveIntervalMs, isStopping)) return;
     try {
-      // 数据面在 Cloudflare，本进程零字节；按用户要求直接回传 0
-      const ok = await w.channel.keepAlive({ time: new Date(), hits: 0, bytes: 0 });
-      if (!ok) throw new Error('主控 ack 为假（可能已被踢）');
+      // 对齐上游 keepalive.ts：回执为服务端日期，falsy = kicked by server
+      const date = await w.channel.keepAlive({ time: new Date(), hits: 0, bytes: 0 });
+      if (!date) throw new Error('kicked by server（回执为假）');
       w.fails = 0;
       log.info(`[${w.tag}] keep-alive OK`);
     } catch (e) {

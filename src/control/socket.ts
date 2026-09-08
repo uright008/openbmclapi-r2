@@ -136,9 +136,14 @@ export class NodeChannel {
     }
   }
 
-  async keepAlive(payload: KeepAlivePayload): Promise<boolean> {
+  /**
+   * 对齐上游 keepalive.ts：回执第二元是服务端日期，falsy = kicked by server。
+   * 调用方看到 falsy 必须走重注册（disable → connect → enable），不能当成功。
+   */
+  async keepAlive(payload: KeepAlivePayload): Promise<unknown> {
     const res = await this.emitAck('keep-alive', payload, 20_000);
-    return Boolean(res);
+    log.debug(`${this.tag()}keep-alive 回执: ${JSON.stringify(res)}`);
+    return res;
   }
 
   /** 非 BYOC 时向主控领 *.openbmclapi.933.moe 证书（本方案用不到，保留兼容性） */
