@@ -199,6 +199,12 @@ export interface Config {
   // ---- 计数回填：数据面完全不在本进程，hits/bytes 一律回 0 ----
   keepaliveZeroCounters: true;
 
+  // ---- 多 cluster 并发保护 ----
+  /** 注册类操作（port-check/enable）最大并发：主控是真机探测，burst 会被限 */
+  opConcurrency: number;
+  /** 多 cluster 错峰启动间隔（毫秒），避免 token/socket 一起打出去 */
+  startStaggerMs: number;
+
   // ---- 其它 ----
   logLevel: string;
   dryRun: boolean;
@@ -278,6 +284,9 @@ function load(): Config {
     allowPartialEnable: bool('ALLOW_PARTIAL_ENABLE', false),
 
     keepaliveZeroCounters: true,
+
+    opConcurrency: Math.max(1, num('CLUSTER_OP_CONCURRENCY', 2)),
+    startStaggerMs: Math.max(0, num('CLUSTER_START_STAGGER_MS', 4000)),
 
     logLevel: str('LOG_LEVEL', 'info')!,
     dryRun: bool('DRY_RUN', false),

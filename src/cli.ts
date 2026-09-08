@@ -24,6 +24,10 @@ BMCLAPI 分发节点：数据面完全交给 Cloudflare R2，本进程只做控�
   sync                 按主控清单把缺失文件灌进 R2（单次）
                          --limit=N --no-gc
   run                  常驻：注册上线 + keep-alive + 周期增量同步
+                         每个 cluster 独立 supervision，一个炸不连累其它
+                         --clusters=N 只用前 N 个身份（逐步加量验证）
+  preflight            上线前探路：token→connect→port-check，不 enable 不写数据
+                         --clusters=N [--skip-port-check]
   status               只读：桶内外对比 / 计数来源
   verify               抽样：源站 HTTP 取回的字节与清单 hash 是否一致
                          --sample=N [--seed=K] [--all]
@@ -53,6 +57,7 @@ async function main(): Promise<void> {
       'no-gc': { type: 'boolean', default: false },
       'no-measure': { type: 'boolean', default: false },
       'skip-port-check': { type: 'boolean', default: false },
+      clusters: { type: 'string', default: undefined },
     },
   });
 
@@ -85,7 +90,21 @@ async function main(): Promise<void> {
       await runForever(cfg, {
         measure: !flags['no-measure'],
         skipPortCheck: flags['skip-port-check'],
+        clusters: pickClusters(cfg, flags.clusters),
       });
+      break;
+    }
+    case 'preflight': {
+      const { preflightOrigin } = await import('./run.js');
+      const count = flags.clusters ? Number(flags.clusters) : undefined;
+      if (flags.clusters && (!Number.isInteger(count) || (count as number) < 1)) {
+        throw new Error('--clusters 必须是正整数');
+      }
+      const rs = await preflightOrigin(cfg, { count, skipPortCheck: flags['skip-port-check'] });
+      for (const r of rs) {
+        process.stdout.write(`${r.ok ? '  OK  ' : ' FAIL '} [${r.tag}] ${r.detail}\n`);
+      }
+      if (rs.some((r) => !r.ok)) process.exitCode = 1;
       break;
     }
     case 'status': {
@@ -202,6 +221,16 @@ async function cmdInspect(cfg: Config): Promise<void> {
     }
   }
   process.stdout.write('\n');
+}
+
+/** --clusters=N：只用前 N 个身份（逐步加量验证时用）。不传则用全部。 */
+function pickClusters(cfg: Config, raw: string | boolean | undefined): Config['clusters'] | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error('--clusters 必须是正整数');
+  if (n >= cfg.clusters.length) return undefined;
+  log.warn(`只用前 ${n}/${cfg.clusters.length} 个身份`);
+  return cfg.clusters.slice(0, n);
 }
 
 async function cmdMeasure(cfg: Config, flags: { force?: boolean; sizes?: string; jobs?: string }): Promise<void> {

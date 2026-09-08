@@ -91,3 +91,30 @@ export function parseRanges(spec: string, max: number): number[] {
   }
   return [...out].sort((a, b) => a - b);
 }
+
+/**
+ * 简易信号量：同一时刻最多放行 limit 个异步操作。
+ * 用途：port-check/enable 是主控真机探测，10 个 cluster 一起上就是 burst，
+ * 排队进、失败不影响排队的其它任务。
+ */
+export class Semaphore {
+  private active = 0;
+  private readonly queue: (() => void)[] = [];
+
+  constructor(private readonly limit: number) {
+    if (!Number.isInteger(limit) || limit < 1) throw new Error(`Semaphore limit 非法: ${limit}`);
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((r) => this.queue.push(r));
+    }
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      this.queue.shift()?.();
+    }
+  }
+}

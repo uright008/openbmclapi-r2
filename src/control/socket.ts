@@ -85,7 +85,17 @@ export class NodeChannel {
         autoConnect: true,
       });
       this.socket = socket;
-      const timer = setTimeout(() => reject(new Error('socket.io 连接超时')), 30_000);
+      const timer = setTimeout(() => {
+        // 超时后把这个半吊子连接拆掉：否则它留在后台反复重连，
+        // 下一次 connect() 又建一条新的，连接越积越多。
+        try {
+          socket.disconnect();
+        } catch {
+          /* 忽略 */
+        }
+        if (this.socket === socket) this.socket = undefined;
+        reject(new Error('socket.io 连接超时'));
+      }, 30_000);
       socket.on('connect', () => {
         clearTimeout(timer);
         log.info(`${this.tag()}已连接主控 ${this.cfg.control} (sid=${socket.id})`);

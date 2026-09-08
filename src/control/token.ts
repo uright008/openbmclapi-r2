@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { USER_AGENT, type ClusterCredential, type Config } from '../config.js';
 import { logger } from '../log.js';
+import { retry, sleep } from '../util.js';
 
 const log = logger('token');
 
@@ -41,27 +42,87 @@ export class TokenManager {
   }
 
   private async fetch(): Promise<string> {
-    const base = this.cfg.control;
-    const challengeUrl = new URL('/openbmclapi-agent/challenge', base);
-    challengeUrl.searchParams.set('clusterId', this.cred.id);
-    const ch = await fetch(challengeUrl, { headers: headers(), signal: AbortSignal.timeout(30_000) });
-    if (!ch.ok) throw new Error(`challenge 失败: ${ch.status} ${await safeText(ch)}`);
-    const { challenge } = (await ch.json()) as ChallengeResponse;
-
-    const signature = createHmac('sha256', this.cred.secret).update(challenge).digest('hex');
-    const res = await fetch(new URL('/openbmclapi-agent/token', base), {
-      method: 'POST',
-      headers: { ...headers(), 'content-type': 'application/json' },
-      body: JSON.stringify({ clusterId: this.cred.id, challenge, signature }),
-      signal: AbortSignal.timeout(30_000),
+    const tag = this.cred.id.slice(0, 6);
+    // 多 cluster 错峰启动后仍可能撞上主控限流：429/5xx 按 Retry-After 退避重试，
+    // 4xx（密钥错、cluster 不存在）直接抛，不浪费时间。
+    const body = await retry(() => this.fetchOnce(), {
+      retries: 4,
+      label: `token/${tag}`,
+      shouldRetry: (e) => isRetryableTokenError(e),
     });
-    if (!res.ok) throw new Error(`token 失败: ${res.status} ${await safeText(res)}`);
-    const body = (await res.json()) as TokenResponse;
     this.token = body.token;
     // 提前 60s 过期，避免边界
     this.expiresAt = Date.now() + Math.max(body.ttl - 60_000, 60_000);
-    log.info(`token ok, ttl=${Math.round(body.ttl / 1000)}s`);
+    log.info(`[${tag}] token ok, ttl=${Math.round(body.ttl / 1000)}s`);
     return body.token;
+  }
+
+  private async fetchOnce(): Promise<TokenResponse> {
+    const base = this.cfg.control;
+    const challengeUrl = new URL('/openbmclapi-agent/challenge', base);
+    challengeUrl.searchParams.set('clusterId', this.cred.id);
+    const ch = await this.request(challengeUrl);
+    const { challenge } = (await ch.json()) as ChallengeResponse;
+
+    const signature = createHmac('sha256', this.cred.secret).update(challenge).digest('hex');
+    const res = await this.request(new URL('/openbmclapi-agent/token', base), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clusterId: this.cred.id, challenge, signature }),
+    });
+    return (await res.json()) as TokenResponse;
+  }
+
+  /** 带 30s 超时 + 429/5xx 识别的请求。网络层异常包装成可重试错误。 */
+  private async request(url: URL, init: RequestInit = {}): Promise<Response> {
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...init,
+        headers: { ...headers(), ...((init.headers as Record<string, string>) ?? {}) },
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (e) {
+      throw new TokenHttpError(0, `请求失败: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (res.status === 429) {
+      await honorRetryAfter(res);
+      throw new TokenHttpError(429, `challenge/token 被限流: ${await safeText(res)}`);
+    }
+    if (res.status >= 500) {
+      throw new TokenHttpError(res.status, `主控 5xx: ${await safeText(res)}`);
+    }
+    if (!res.ok) {
+      throw new TokenHttpError(res.status, `token 失败: ${res.status} ${await safeText(res)}`);
+    }
+    return res;
+  }
+}
+
+/** HTTP 状态码携带的错误：status=0 表示没到 HTTP 层（DNS/连接/超时），一律可重试 */
+export class TokenHttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export function isRetryableTokenError(e: unknown): boolean {
+  if (e instanceof TokenHttpError) {
+    return e.status === 0 || e.status === 429 || e.status >= 500;
+  }
+  // 非本模块的网络层异常（fetch failed、ECONNRESET、超时…）：可重试
+  const m = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+  return /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|timeout|abort|AbortError/i.test(m);
+}
+
+async function honorRetryAfter(res: Response): Promise<void> {
+  const raw = res.headers.get('retry-after');
+  const secs = raw ? Number(raw) : NaN;
+  if (Number.isFinite(secs) && secs > 0 && secs <= 300) {
+    await sleep(secs * 1000);
   }
 }
 
