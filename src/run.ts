@@ -25,73 +25,88 @@ export interface RunOptions {
  */
 export async function runForever(cfg: Config, opts: RunOptions = {}): Promise<void> {
   const store = new R2Store();
-  const control = new ControlClient(cfg);
-  const channel = new NodeChannel(cfg, () => control.token);
+  const short = (id: string) => id.slice(0, 6);
+  // 每个 cluster 独立的身份（token）与通道（socket）；数据面与同步是共用的
+  const controls = cfg.clusters.map((c) => new ControlClient(cfg, c));
+  const channels = controls.map((control, i) => new NodeChannel(cfg, () => control.token, short(cfg.clusters[i]!.id)));
   let stopping = false;
 
-  await control.token;
-  log.info('token 就绪');
+  await Promise.all(controls.map((c) => c.token));
+  log.info(`token 就绪（${controls.length} 个 cluster）`);
 
   if (opts.measure !== false) await ensureMeasure(cfg, store);
 
   if (opts.sync !== false) {
+    if (cfg.clusters.length > 1) {
+      log.info(`多 cluster 模式：${cfg.clusters.length} 个身份共用同一份 R2 数据与源站，清单同步只跑一次`);
+    }
     await syncWithRetry(cfg);
   }
 
-  await channel.connect();
-  if (!opts.skipPortCheck) {
-    try {
-      await channel.portCheck();
-    } catch (e) {
-      log.error(`port-check 失败: ${msg(e)}`);
-      log.error(
-        `主控会访问 ${cfg.publicProto}://${cfg.publicHost}:${cfg.publicPort}/download/<hash>。` +
-          `请确认 R2 custom domain 已绑定并能按请求路径命中对象。`,
-      );
-      throw e;
+  await Promise.all(channels.map((ch) => ch.connect()));
+  // port-check / enable 逐个来：哪个 cluster 被主控拒绝，日志里一眼能分清
+  for (const [i, ch] of channels.entries()) {
+    const tag = short(cfg.clusters[i]!.id);
+    if (!opts.skipPortCheck) {
+      try {
+        await ch.portCheck();
+      } catch (e) {
+        log.error(
+          `[${tag}] port-check 失败: ${msg(e)}；` +
+            `主控会访问 ${cfg.publicProto}://${cfg.publicHost}:${cfg.publicPort}/download/<hash>。` +
+            `请确认 R2 custom domain 已绑定并能按请求路径命中对象。`,
+        );
+        throw e;
+      }
+    } else {
+      log.warn(`[${tag}] 已跳过 port-check`);
     }
-  } else {
-    log.warn('已跳过 port-check');
+    await ch.enable();
   }
-  await channel.enable();
-  log.info(`节点上线：源站 ${cfg.originBase}，本进程只提供控制面（keep-alive 上报 hits=0 bytes=0）`);
+  log.info(`节点上线 x${channels.length}：源站 ${cfg.originBase}，本进程只提供控制面（keep-alive 上报 hits=0 bytes=0）`);
 
   const stop = async (signal: string) => {
     if (stopping) return;
     stopping = true;
-    log.info(`收到 ${signal}，下线节点`);
-    await channel.disable().catch((e) => log.warn('disable 异常', msg(e)));
-    channel.disconnect();
+    log.info(`收到 ${signal}，下线 ${channels.length} 个节点`);
+    await Promise.allSettled(channels.map((ch) => ch.disable()));
+    for (const ch of channels) ch.disconnect();
     process.exit(0);
   };
   process.on('SIGINT', () => void stop('SIGINT'));
   process.on('SIGTERM', () => void stop('SIGTERM'));
 
-  let keepaliveFails = 0;
+  const keepaliveFails = channels.map(() => 0);
   let busy = false;
 
   const tickKeepAlive = async () => {
     if (busy || stopping) return;
     busy = true;
     try {
-      const ok = await channel.keepAlive({
-        time: new Date(),
-        // 数据面在 Cloudflare，本进程零字节；按用户要求直接回传 0
-        hits: 0,
-        bytes: 0,
-      });
-      if (!ok) throw new Error('主控 ack 为假（可能已被踢）');
-      keepaliveFails = 0;
-      log.info('keep-alive OK');
-    } catch (e) {
-      keepaliveFails++;
-      log.error(`keep-alive 失败 ${keepaliveFails}/3: ${msg(e)}`);
-      if (keepaliveFails >= 3) {
-        keepaliveFails = 0;
+      // 每个 cluster 独立的心跳与失败计数：一个被踢不影响其它
+      for (const [i, ch] of channels.entries()) {
+        const tag = short(cfg.clusters[i]!.id);
         try {
-          await rereregister(channel);
-        } catch (e2) {
-          log.error('重新注册失败:', msg(e2));
+          const ok = await ch.keepAlive({
+            time: new Date(),
+            // 数据面在 Cloudflare，本进程零字节；按用户要求直接回传 0
+            hits: 0,
+            bytes: 0,
+          });
+          if (!ok) throw new Error('主控 ack 为假（可能已被踢）');
+          keepaliveFails[i] = 0;
+          log.info(`[${tag}] keep-alive OK`);
+        } catch (e) {
+          keepaliveFails[i]!++;
+          log.error(`[${tag}] keep-alive 失败 ${keepaliveFails[i]}/3: ${msg(e)}`);
+          if (keepaliveFails[i]! >= 3) {
+            keepaliveFails[i] = 0;
+            try {
+              await rereregister(ch);
+            } catch (e2) {
+              log.error(`[${tag}] 重新注册失败:`, msg(e2));
+            }
+          }
         }
       }
     } finally {

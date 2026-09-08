@@ -53,6 +53,72 @@ function noProxyFromEnv(): string | undefined {
   return str('NO_PROXY') ?? str('no_proxy');
 }
 
+export interface ClusterCredential {
+  id: string;
+  secret: string;
+}
+
+const envVal = (env: NodeJS.ProcessEnv, name: string): string | undefined => {
+  const v = env[name];
+  if (v === undefined || v === '') return undefined;
+  return v;
+};
+
+/**
+ * 多 cluster 凭证解析（纯函数，可单元测试）：
+ *  1. `CLUSTERS='[{"id":"...","secret":"..."}, ...]'`（10 个 cluster 时用这个最省事）；
+ *  2. 否则传统单组 `CLUSTER_ID` + `CLUSTER_SECRET`，外加可选的编号扩展
+ *     `CLUSTER_ID_2`/`CLUSTER_SECRET_2` … `CLUSTER_ID_N`/`CLUSTER_SECRET_N`。
+ * id 重复大概率是复制粘贴手误，直接报错。
+ */
+export function parseClusters(env: NodeJS.ProcessEnv): ClusterCredential[] {
+  const json = (env.CLUSTERS ?? '').trim();
+  if (json) {
+    let arr: unknown;
+    try {
+      arr = JSON.parse(json);
+    } catch {
+      throw new Error('CLUSTERS 不是合法 JSON，应为 [{"id":"...","secret":"..."}]');
+    }
+    if (!Array.isArray(arr) || arr.length === 0) {
+      throw new Error('CLUSTERS 必须是至少含 1 个 {id, secret} 的数组');
+    }
+    const out = arr.map((c, i) => {
+      const id = typeof c === 'object' && c !== null ? (c as { id?: unknown }).id : undefined;
+      const secret = typeof c === 'object' && c !== null ? (c as { secret?: unknown }).secret : undefined;
+      if (typeof id !== 'string' || !id.trim()) throw new Error(`CLUSTERS[${i}].id 缺失`);
+      if (typeof secret !== 'string' || !secret.trim()) throw new Error(`CLUSTERS[${i}].secret 缺失`);
+      return { id: id.trim(), secret: secret.trim() };
+    });
+    assertUnique(out);
+    return out;
+  }
+  const out: ClusterCredential[] = [];
+  const take = (id: string | undefined, secret: string | undefined, label: string): boolean => {
+    if (id === undefined && secret === undefined) return false;
+    if (!id || !secret) throw new Error(`${label} 必须成对出现（id 和 secret 缺一不可）`);
+    out.push({ id, secret });
+    return true;
+  };
+  take(envVal(env, 'CLUSTER_ID'), envVal(env, 'CLUSTER_SECRET'), 'CLUSTER_ID/CLUSTER_SECRET');
+  for (let i = 2; ; i++) {
+    if (!take(envVal(env, `CLUSTER_ID_${i}`), envVal(env, `CLUSTER_SECRET_${i}`), `CLUSTER_ID_${i}/CLUSTER_SECRET_${i}`)) {
+      break;
+    }
+  }
+  if (out.length === 0) throw new Error('缺少环境变量 CLUSTER_ID（多 cluster 请用 CLUSTERS JSON 数组）');
+  assertUnique(out);
+  return out;
+}
+
+function assertUnique(out: ClusterCredential[]): void {
+  const seen = new Set<string>();
+  for (const c of out) {
+    if (seen.has(c.id)) throw new Error(`cluster ${c.id} 重复配置`);
+    seen.add(c.id);
+  }
+}
+
 /**
  * 剥掉 endpoint 上多余的 path/query，S3 client 只接受 scheme://host
  */
@@ -63,6 +129,13 @@ function normalizeEndpoint(raw: string): string {
 
 export interface Config {
   // ---- 控制面（与上游 openbmclapi 同名，便于对照） ----
+  /**
+   * 多 cluster 共用一个上线：同一份 R2 数据 + 同一个源站 origin，
+   * 控制面按每个 credential 各自连 socket、各做 keep-alive/enable。
+   * 文件清单是主控全局的，与 cluster 无关，所以同步只跑一次。
+   */
+  clusters: ClusterCredential[];
+  /** = clusters[0]，所有单身份代码路径（sync/verify/inspect 取清单）继续用它 */
   clusterId: string;
   clusterSecret: string;
   /** 主控基址 */
@@ -153,6 +226,7 @@ function deriveOrigin(): { host: string; port: number; proto: 'http' | 'https'; 
 
 function load(): Config {
   const origin = deriveOrigin();
+  const clusters = parseClusters(process.env);
   const prefix = (str('R2_BASE_PATH', '/') ?? '/')
     .replace(/^\/+/, '')
     .replace(/\/+$/, '');
@@ -161,8 +235,9 @@ function load(): Config {
     throw new Error(`MEASURE_MAX 不能超过主控协议上限 ${MEASURE_PROTOCOL_MAX}`);
   }
   return {
-    clusterId: required('CLUSTER_ID'),
-    clusterSecret: required('CLUSTER_SECRET'),
+    clusters,
+    clusterId: clusters[0]!.id,
+    clusterSecret: clusters[0]!.secret,
     control: str('CLUSTER_BMCLAPI', 'https://openbmclapi.bangbang93.com')!,
     publicHost: origin.host,
     publicPort: origin.port,
@@ -232,6 +307,8 @@ export function getConfig(): Config {
 export function describeConfig(c: Config): Record<string, unknown> {
   return {
     clusterId: `${c.clusterId.slice(0, 4)}…`,
+    clusters: c.clusters.map((x) => `${x.id.slice(0, 4)}…`),
+    clusterCount: c.clusters.length,
     control: c.control,
     origin: `${c.publicProto}://${c.publicHost}:${c.publicPort}`,
     originBase: c.originBase,

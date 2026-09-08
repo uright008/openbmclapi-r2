@@ -29,6 +29,10 @@ BMCLAPI 分发节点：数据面完全交给 Cloudflare R2，本进程只做控�
                          --sample=N [--seed=K] [--all]
   probe-cache          边缘缓存体检：源站是否把 404 也缓存了（上线前必查）
 
+多 cluster 共用一个上线：CLUSTERS='[{"id":"...","secret":"..."},...]'
+  同一份 R2 数据 + 同一个源站，控制面按每个身份各连各的 socket。
+  run 会逐个 port-check/enable/keep-alive；sync 只跑一次。
+
 公共 flag: --dry-run  --verbose  --help
 `;
 
@@ -113,8 +117,11 @@ async function cmdInspect(cfg: Config): Promise<void> {
   process.stdout.write(`\n=== 配置 ===\n${JSON.stringify(describeConfig(cfg), null, 2)}\n`);
 
   process.stdout.write('\n=== 主控 ===\n');
-  await control.token;
-  process.stdout.write('  token           OK\n');
+  for (const c of cfg.clusters) {
+    const cc = new ControlClient(cfg, c);
+    await cc.token;
+    process.stdout.write(`  token  ${c.id.slice(0, 6)}…  OK\n`);
+  }
   const conf = await control.configuration();
   process.stdout.write(`  configuration   sync.source=${conf.sync.source} concurrency=${conf.sync.concurrency}\n`);
   const t0 = Date.now();

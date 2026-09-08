@@ -45,7 +45,13 @@ export class NodeChannel {
   constructor(
     private readonly cfg: Config,
     private readonly getToken: () => Promise<string>,
+    /** 多 cluster 共用一个进程时，用来区分日志（传 cluster id 前几位） */
+    private readonly label = '',
   ) {}
+
+  private tag(): string {
+    return this.label ? `[${this.label}] ` : '';
+  }
 
   get info(): NodeInfo {
     return {
@@ -82,18 +88,18 @@ export class NodeChannel {
       const timer = setTimeout(() => reject(new Error('socket.io 连接超时')), 30_000);
       socket.on('connect', () => {
         clearTimeout(timer);
-        log.info(`已连接主控 ${this.cfg.control} (sid=${socket.id})`);
+        log.info(`${this.tag()}已连接主控 ${this.cfg.control} (sid=${socket.id})`);
         resolve();
       });
       socket.on('connect_error', (e) => {
         log.debug('connect_error', e.message);
       });
       socket.on('disconnect', (reason) => {
-        log.warn(`与主控断开: ${reason}`);
+        log.warn(`${this.tag()}与主控断开: ${reason}`);
       });
       socket.on('message', (m: unknown) => log.info('主控消息:', typeof m === 'string' ? m : JSON.stringify(m)));
       socket.on('warden-error', (d: unknown) => log.warn('主控巡检异常回报:', JSON.stringify(d)));
-      socket.io.on('reconnect', (attempt: number) => log.info(`第 ${attempt} 次重连成功`));
+      socket.io.on('reconnect', (attempt: number) => log.info(`${this.tag()}第 ${attempt} 次重连成功`));
     }).finally(() => (this.connecting = undefined));
     return this.connecting;
   }
@@ -102,21 +108,21 @@ export class NodeChannel {
   async portCheck(): Promise<void> {
     const res = await this.emitAck('port-check', this.info, 60_000);
     if (res !== true) throw new Error('port-check 未通过');
-    log.info(`port-check 通过: ${this.cfg.publicProto}://${this.info.host}:${this.info.port}`);
+    log.info(`${this.tag()}port-check 通过: ${this.cfg.publicProto}://${this.info.host}:${this.info.port}`);
   }
 
   async enable(): Promise<void> {
     const res = await this.emitAck('enable', this.info, 300_000);
     if (res !== true) throw new Error(`enable 返回 ${JSON.stringify(res)}`);
-    log.info('节点已上线（enable）');
+    log.info(`${this.tag()}节点已上线（enable）`);
   }
 
   async disable(): Promise<void> {
     try {
       await this.emitAck('disable', null, 30_000);
-      log.info('节点已下线（disable）');
+      log.info(`${this.tag()}节点已下线（disable）`);
     } catch (e) {
-      log.warn('disable 失败', msg(e));
+      log.warn(`${this.tag()}disable 失败`, msg(e));
     }
   }
 

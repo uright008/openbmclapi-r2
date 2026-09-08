@@ -1,6 +1,6 @@
 import avsc from 'avsc';
 import { zstdDecompressSync } from 'node:zlib';
-import { USER_AGENT, type Config } from '../config.js';
+import { USER_AGENT, type ClusterCredential, type Config } from '../config.js';
 import { logger } from '../log.js';
 import type { AgentConfiguration, FileEntry } from '../types.js';
 import { TokenManager } from './token.js';
@@ -44,8 +44,11 @@ export function decodeFileList(buf: Buffer): FileEntry[] {
 export class ControlClient {
   readonly tokens: TokenManager;
 
-  constructor(protected readonly cfg: Config) {
-    this.tokens = new TokenManager(cfg);
+  constructor(
+    protected readonly cfg: Config,
+    cred?: ClusterCredential,
+  ) {
+    this.tokens = new TokenManager(cfg, cred);
   }
 
   get token(): Promise<string> {
