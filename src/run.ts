@@ -196,33 +196,50 @@ async function supervise(
 async function heartbeatLoop(cfg: Config, w: Worker, isStopping: () => boolean): Promise<void> {
   for (;;) {
     if (await sleepOrStopped(cfg.keepaliveIntervalMs, isStopping)) return;
+
+    // 两类失败必须分开处理（对齐上游 keepalive.ts）：
+    //  - 回执为假 = 被主控踢下线，是确定事件，立刻回注册（上游同样立刻 restart）。
+    //    之前把它当成"第 N/3 次失败"，每次踢线都白等两个心跳周期（实测 22/22 组都是
+    //    连续 3 次假回执后才回注册，容忍一次都没救回来过）。
+    //  - 抛异常 = 网络/超时，可能自愈，连续 3 次才回注册。
+    let kicked = false;
     try {
-      // 对齐上游 keepalive.ts：回执为服务端日期，falsy = kicked by server
+      // 回执为服务端日期，falsy = kicked by server
       const date = await w.channel.keepAlive({ time: new Date(), hits: 0, bytes: 0 });
-      if (!date) throw new Error('kicked by server（回执为假）');
-      w.fails = 0;
-      log.info(`[${w.tag}] keep-alive OK`);
+      if (date) {
+        w.fails = 0;
+        log.info(`[${w.tag}] keep-alive OK`);
+        continue;
+      }
+      kicked = true;
     } catch (e) {
       if (isStopping()) return;
       w.fails++;
-      log.error(`[${w.tag}] keep-alive 失败 ${w.fails}/3: ${msg(e)}`);
-      if (w.fails >= 3) {
-        w.fails = 0;
-        w.online = false;
-        log.warn(`[${w.tag}] 心跳连续失败，回注册轮`);
-        try {
-          await w.channel.disable();
-        } catch (e2) {
-          log.warn(`[${w.tag}] disable 失败`, msg(e2));
-        }
-        try {
-          w.channel.disconnect();
-        } catch {
-          /* 忽略 */
-        }
-        return;
-      }
+      log.error(`[${w.tag}] keep-alive 异常 ${w.fails}/3: ${msg(e)}`);
+      if (w.fails < 3) continue;
     }
+    if (isStopping()) return;
+
+    // 回注册轮：supervise 会重新 connect → port-check → enable。
+    // 不走 backoff：被踢不是本地错误，退避只会延长离线时间。
+    w.fails = 0;
+    w.online = false;
+    log.warn(
+      kicked
+        ? `[${w.tag}] 被主控踢下线（keep-alive 回执为假），立即回注册轮`
+        : `[${w.tag}] 心跳连续异常 3/3，回注册轮`,
+    );
+    try {
+      await w.channel.disable();
+    } catch (e2) {
+      log.warn(`[${w.tag}] disable 失败`, msg(e2));
+    }
+    try {
+      w.channel.disconnect();
+    } catch {
+      /* 忽略 */
+    }
+    return;
   }
 }
 
